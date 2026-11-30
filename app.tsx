@@ -45,12 +45,26 @@ const STYLE = `
 
 type Role = "user" | "assistant";
 type MessageTime = { ms: number; role: Role };
-type Fiber = { memoizedProps?: unknown; return?: Fiber | null };
+type Fiber = {
+  memoizedProps?: unknown;
+  return?: Fiber | null;
+  alternate?: Fiber | null;
+  stateNode?: { current?: Fiber } | null;
+};
 
+// Follow the committed React branch when a host element has been reused.
 function fiberOf(element: Element): Fiber | null {
   for (const key of Object.keys(element)) {
     if (key.startsWith("__reactFiber$")) {
-      return (element as unknown as Record<string, Fiber>)[key] ?? null;
+      const fiber = (element as unknown as Record<string, Fiber | undefined>)[key] ?? null;
+      let root = fiber;
+      while (root?.return) root = root.return;
+      if (root?.alternate && root.stateNode?.current === root.alternate) {
+        let ancestor: Fiber | null = fiber;
+        while (ancestor && !ancestor.alternate) ancestor = ancestor.return ?? null;
+        return ancestor?.alternate ?? fiber;
+      }
+      return fiber;
     }
   }
   return null;
@@ -138,6 +152,7 @@ function SettingsBridge() {
   return null;
 }
 
+// Track changed message columns and refresh all labels only when the format can change.
 function mountTimestamps(signal: AbortSignal): () => void {
   const style = document.createElement("style");
   style.id = STYLE_ID;
@@ -145,21 +160,39 @@ function mountTimestamps(signal: AbortSignal): () => void {
   document.head.appendChild(style);
 
   let frame = 0;
-  // A message element keeps its time and author for life; walk React's tree
-  // once per element, not on every DOM change while a reply streams.
-  const known = new WeakMap<Element, MessageTime>();
+  let refreshAll = false;
+  const pending = new Set<Element>();
+  const known = new Map<Element, { time: MessageTime; formatter: Formatter }>();
+  const trackedColumns = `${MESSAGE_SELECTOR}, [${LABEL_ATTR}]`;
 
+  // Render the current labels for affected columns and release removed columns.
   const scan = () => {
     frame = 0;
     if (signal.aborted) return;
-    const now = new Date();
-    for (const element of document.querySelectorAll(MESSAGE_SELECTOR)) {
-      let time = known.get(element) ?? null;
-      if (!time) {
-        time = readMessageTime(element);
-        if (time) known.set(element, time);
+    if (refreshAll) {
+      refreshAll = false;
+      for (const element of document.querySelectorAll(MESSAGE_SELECTOR)) {
+        pending.add(element);
       }
-      if (!time) continue;
+    }
+    const now = new Date();
+    for (const element of pending) {
+      const time = element.isConnected && element.matches(MESSAGE_SELECTOR)
+        ? readMessageTime(element)
+        : null;
+      if (!time) {
+        if (known.delete(element)) {
+          element.removeAttribute(LABEL_ATTR);
+          element.removeAttribute(ROLE_ATTR);
+        }
+        continue;
+      }
+      const previous = known.get(element);
+      if (previous?.formatter === current &&
+          previous.time.ms === time.ms && previous.time.role === time.role) {
+        continue;
+      }
+      known.set(element, { time, formatter: current });
       const label = current.label(time.ms, now);
       if (element.getAttribute(LABEL_ATTR) !== label) {
         element.setAttribute(LABEL_ATTR, label);
@@ -168,35 +201,75 @@ function mountTimestamps(signal: AbortSignal): () => void {
         element.setAttribute(ROLE_ATTR, time.role);
       }
     }
+    pending.clear();
   };
 
+  // Coalesce changes until the next frame.
   const schedule = () => {
     if (frame === 0 && !signal.aborted) frame = requestAnimationFrame(scan);
   };
 
-  // Attribute writes are not observed, so the scan cannot retrigger itself.
-  const observer = new MutationObserver(schedule);
-  observer.observe(document.body, { childList: true, subtree: true });
-  // "Today" becomes "Yesterday" after midnight without any DOM change.
-  const refresh = window.setInterval(() => {
-    rebuildFormatter();
-    schedule();
-  }, REFRESH_MS);
-  listeners.add(schedule);
-  schedule();
+  // Include a new or detached subtree's own messages and its message descendants.
+  const queueSubtree = (node: Node) => {
+    if (!(node instanceof Element)) return;
+    if (node.matches(trackedColumns)) pending.add(node);
+    if (!node.firstElementChild) return;
+    for (const element of node.querySelectorAll(trackedColumns)) pending.add(element);
+  };
 
-  return () => {
+  // Queue only columns that a mutation can have added, removed, or rebound.
+  const observer = new MutationObserver((records) => {
+    for (const record of records) {
+      const target = record.target instanceof Element ? record.target : record.target.parentElement;
+      const column = target?.closest(MESSAGE_SELECTOR);
+      if (column) pending.add(column);
+      if (record.type === "attributes") queueSubtree(record.target);
+      for (const node of record.addedNodes) queueSubtree(node);
+      for (const node of record.removedNodes) queueSubtree(node);
+    }
+    if (pending.size > 0) schedule();
+  });
+  // Attribute writes are not observed, so the scan cannot retrigger itself.
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["data-message-column", "data-timeline-row-id"],
+  });
+
+  // Refresh mounted labels for settings changes, clock changes, and the initial view.
+  const refreshLabels = () => {
+    refreshAll = true;
+    schedule();
+  };
+  // Rebuild the formatter once a minute for midnight and time-zone changes.
+  const refreshTimer = window.setInterval(() => {
+    rebuildFormatter();
+    refreshLabels();
+  }, REFRESH_MS);
+  listeners.add(refreshLabels);
+  refreshLabels();
+
+  // Remove labels, observers, and pending work when the content script stops.
+  const dispose = () => {
+    signal.removeEventListener("abort", dispose);
     observer.disconnect();
-    window.clearInterval(refresh);
-    listeners.delete(schedule);
+    window.clearInterval(refreshTimer);
+    listeners.delete(refreshLabels);
     if (frame !== 0) cancelAnimationFrame(frame);
     frame = 0;
-    for (const element of document.querySelectorAll(`[${LABEL_ATTR}]`)) {
+    pending.clear();
+    for (const element of known.keys()) {
       element.removeAttribute(LABEL_ATTR);
       element.removeAttribute(ROLE_ATTR);
     }
+    known.clear();
     style.remove();
   };
+  signal.addEventListener("abort", dispose, { once: true });
+  if (signal.aborted) dispose();
+  return dispose;
 }
 
 export default definePluginApp((app) => {
